@@ -19,7 +19,8 @@ Scripturi în `bin/` pentru gestionarea sesiunilor de agenți AI în `tmux`:
 Navighezi cu săgețile sau `j`/`k`, alegi cu Enter și ieși cu `q`.
 Cu `x` poți închide o sesiune activă (cu confirmare) sau șterge o intrare oprită.
 Te detașezi cu `Ctrl+b`, apoi `d`; rulezi din nou scriptul pentru reatașare.
-Din interiorul tmux, alegerea unei sesiuni schimbă clientul curent la acea sesiune.
+Enter te atașează direct la panoul agentului, inclusiv când acesta rulează
+într-o fereastră inactivă. Din interiorul tmux, clientul curent trece la acel panou.
 După ieșirea din agent, sesiunea tmux rămâne deschisă cu un shell.
 Sesiunile oprite sunt păstrate în istoric și pot fi repornite manual din meniu.
 
@@ -39,9 +40,15 @@ de tmux, inclusiv output-ul agentului, nu doar interacțiunea utilizatorului.
 Pentru sesiunile oprite se afișează ultimele valori observate când meniul
 a fost deschis. Pentru istoricul vechi fără timpi salvați apare `unknown`.
 
+Meniul verifică procesele din toate panourile înainte de a reporni o sesiune.
 Dacă agentul s-a închis și panoul a rămas la shell, sesiunea apare la oprite.
 La reluare, agentul pornește într-o fereastră nouă a aceleiași sesiuni tmux,
 păstrând fereastra veche și output-ul ei. Dacă sesiunea tmux nu mai există,
-este recreată. O conversație salvată este reluată direct; în Codex, dacă ID-ul
-nu este cunoscut, poți continua ultima conversație din folder sau alege alta.
+este recreată. Dacă ID-ul salvat al conversației este deja asociat cu o sesiune
+activă, meniul te duce la acea sesiune. În Codex, dacă ID-ul nu este cunoscut,
+poți continua ultima conversație din folder sau alege alta.
 Erorile de lansare/atașare permit revenirea la meniu.
+
+Scripturile pentru agenți folosesc `flock` pentru a coordona lansările simultane.
+Pentru instalare individuală, creează symlink-uri către scripturile din `bin/`
+pentru ca acestea să găsească fișierul comun `tmux_agent_common.bash`.

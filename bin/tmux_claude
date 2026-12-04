@@ -25,15 +25,18 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]*) ;; *) export LC_CTYP
 die() { echo "Eroare: $*" >&2; exit 1; }
 command -v tmux >/dev/null 2>&1 || die "tmux nu e instalat"
 command -v "$CLAUDE_BIN" >/dev/null 2>&1 || die "'$CLAUDE_BIN' nu e în PATH"
+command -v flock >/dev/null 2>&1 || die "flock nu e instalat"
 touch "$REG"
 
 # ---------------- utilitare ----------------
 
-running() { tmux has-session -t "=$1" 2>/dev/null </dev/null; }
+AGENT=claude
+AGENT_BIN="$CLAUDE_BIN"
+LAUNCHER_PATH=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+source "${LAUNCHER_PATH%/*}/tmux_agent_common.bash" || exit 1
+
 short()   { echo "${1/#$HOME/~}"; }
 safe()    { local n="$1"; echo "${n//[.: ]/_}"; }          # tmux nu acceptă . : în nume
-# Marcajul explicit are prioritate față de nume și istoricul vechi.
-mark_ours() { tmux set-option -t "=$1:" @agent claude 2>/dev/null </dev/null; }
 legacy_ours() {
   local sid owner
   IFS=$'\t' read -r _ _ sid _ owner <<< "$(reg_get "$1")"
@@ -43,27 +46,6 @@ legacy_ours() {
     cc-*|claude-*|codex-*|omp-*|agy-*|vibe-*) return 1 ;;
   esac
   [ -n "$sid" ] && [ "$sid" != - ]
-}
-session_ours() {
-  local owner pid line t1 t2
-  owner=$(tmux show-option -v -t "=$1:" @agent 2>/dev/null </dev/null)
-  [ -n "$owner" ] && { [ "$owner" = claude ]; return; }
-  if legacy_ours "$1"; then mark_ours "$1"; return 0; fi
-  pid=$(tmux display-message -p -t "=$1:" '#{pane_pid}' 2>/dev/null </dev/null)
-  [ -n "$pid" ] || return 1
-  # Identifică executabilul agentului, inclusiv când este pornit prin node/bash.
-  # Nu consideră procesele node/python ca agenți fără numele executabilului.
-  while IFS= read -r line; do
-    read -r t1 t2 _ <<< "$line"
-    case "$t1" in
-      "$CLAUDE_BIN"|*/"${CLAUDE_BIN##*/}") mark_ours "$1"; return 0 ;;
-      sh|*/sh|bash|*/bash|dash|*/dash|node|*/node|bun|*/bun|env|*/env|python*)
-        case "$t2" in
-          "$CLAUDE_BIN"|*/"${CLAUDE_BIN##*/}") mark_ours "$1"; return 0 ;;
-        esac ;;
-    esac
-  done < <(ps -o args= -p "$pid" 2>/dev/null; ps -o args= --ppid "$pid" 2>/dev/null)
-  return 1
 }
 
 # Leagă gruparea de folderul de pornire al sesiunii, nu de cd-ul din panou.
@@ -131,34 +113,16 @@ for l in open(sys.argv[1], errors='ignore'):
 EOF
 }
 
-attach() {
-  if [ -n "${TMUX:-}" ]; then tmux switch-client -t "=$1"; else tmux attach-session -t "=$1"; fi
-}
-
-# Un panou rămas la shell nu înseamnă că agentul mai rulează.
-agent_stopped() {
-  local command dead
-  dead=$(tmux display-message -p -t "=$1:" '#{pane_dead}' 2>/dev/null </dev/null)
-  [ "$dead" = 1 ] && return 0
-  command=$(tmux display-message -p -t "=$1:" '#{pane_current_command}' 2>/dev/null </dev/null)
-  case "${command##*/}" in bash|sh|dash|zsh|fish|ksh) return 0 ;; esac
-  return 1
-}
-
 launch() {  # nume folder id new|resume
   local name="$1" dir="$2" sid="$3" cmd
   [ -d "$dir" ] || { echo "Folderul '$dir' nu mai există." >&2; return 1; }
-  if [ "$4" = new ]; then cmd="$CLAUDE_BIN --session-id '$sid'"
-  else cmd="$CLAUDE_BIN --resume '$sid' || $CLAUDE_BIN --continue"
+  local quoted_sid
+  printf -v cmd '%q' "$CLAUDE_BIN"
+  printf -v quoted_sid '%q' "$sid"
+  if [ "$4" = new ]; then cmd+=" --session-id $quoted_sid"
+  else cmd+=" --resume $quoted_sid || $cmd --continue"
   fi
-  # după ce iese claude, sesiunea rămâne deschisă cu un shell
-  if running "$name"; then
-    session_ours "$name" && agent_stopped "$name" || return 1
-    tmux new-window -t "=$name:" -c "$dir" "$cmd; exec \${SHELL:-bash}" || return 1
-  else
-    tmux new-session -d -s "$name" -c "$dir" "$cmd; exec \${SHELL:-bash}" || return 1
-  fi
-  mark_ours "$name"
+  launch_command "$name" "$dir" "$cmd"
 }
 
 # Timpul de activitate este cel raportat de tmux (inclusiv output în panou).
@@ -184,27 +148,6 @@ session_times() {
   printf 'started %s · active %s' "$(relative_time "$created")" "$(relative_time "$activity")"
 }
 
-# ---------------- istoricul ----------------
-
-reg_get() { awk -F'\t' -v n="$1" '$1 == n {print; exit}' "$REG"; }
-reg_del() {
-  local tmp; tmp=$(mktemp)
-  awk -F'\t' -v n="$1" '$1 != n && $1 != ""' "$REG" > "$tmp" && mv "$tmp" "$REG"
-}
-reg_set() {  # nume folder id — adaugă sau înlocuiește
-  local created activity
-  created=$(tmux display-message -p -t "=$1:" '#{session_created}' 2>/dev/null </dev/null)
-  activity=$(tmux display-message -p -t "=$1:" '#{session_activity}' 2>/dev/null </dev/null)
-  reg_del "$1"
-  # "-" = conversație necunoscută (un câmp gol s-ar pierde la citire)
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "${3:--}" "$(date '+%Y-%m-%d %H:%M')" claude "${created:--}" "${activity:--}" >> "$REG"
-}
-reg_touch() {  # actualizează timpii, păstrând conversația salvată
-  local sid
-  sid=$(awk -F'\t' -v n="$1" '$1 == n {print $3; exit}' "$REG")
-  reg_set "$1" "$2" "$sid"
-}
-
 # ---------------- acțiuni ----------------
 
 new_session() {  # folder
@@ -212,22 +155,12 @@ new_session() {  # folder
   def=$(safe "cc-$(basename "$1")-$(date +%H%M%S)")
   read -rp "Nume sesiune [$def]: " name
   name=$(safe "${name:-$def}")
-  if ! running "$name"; then
-    sid=$(uuid)
-    launch "$name" "$1" "$sid" new || return 1
-    reg_set "$name" "$1" "$sid"
-  fi
-  session_ours "$name" || { echo "Sesiunea '$name' aparține altui tool." >&2; return 1; }
-  attach "$name"
+  sid=$(uuid)
+  open_session "$name" "$1" "$sid" new
 }
 
-open_conv() {  # nume folder id — pornește conversația în sesiunea dată și atașează
-  if ! running "$1" || agent_stopped "$1"; then
-    launch "$1" "$2" "$3" resume || return 1
-    reg_set "$1" "$2" "$3"
-  fi
-  session_ours "$1" || { echo "Sesiunea '$1' aparține altui tool." >&2; return 1; }
-  attach "$1"
+open_conv() {  # nume folder id
+  open_session "$1" "$2" "$3" resume
 }
 
 # ---------------- elementele meniului ----------------
@@ -268,7 +201,7 @@ build_main() {
     path=$(tmux display-message -p -t "=$n:" '#{session_path}' 2>/dev/null </dev/null)
     cmd=$(tmux display-message -p -t "=$n:" '#{pane_current_command}' 2>/dev/null </dev/null)
     att=$(tmux display-message -p -t "=$n:" '#{session_attached}' 2>/dev/null </dev/null)
-    reg_touch "$n" "$path"                         # ține minte sesiunea și folderul ei
+    with_registry_lock reg_touch "$n" "$path"  # ține minte sesiunea și folderul ei
     IFS=$'\t' read -r _ d s _ <<< "$(reg_get "$n")"; [ "$s" = - ] && s=
     lbl="$n   $(short "$path")"
     if [ -n "$s" ]; then lbl+="   · $(preview "$(convdir "$d")/$s.jsonl")"
@@ -367,14 +300,12 @@ menu() {  # setează CUR și KEY_ACT (enter|x); întoarce 1 la q/Esc
 
 # pasul 2 pentru o sesiune oprită fără conversație cunoscută
 sub_menu() {  # nume folder
-  local sid
   CUR=0
   build_sub "$1" "$2"
   while menu; do
     [ "$KEY_ACT" = enter ] || continue
     case "${A[$CUR]}" in
-      subnew)  sid=$(uuid); launch "$1" "$2" "$sid" new || return 1
-               reg_set "$1" "$2" "$sid"; attach "$1" && exit ;;
+      subnew) open_session "$1" "$2" "$(uuid)" new && exit ;;
       subconv) open_conv "$1" "$2" "${S[$CUR]}" && exit ;;
     esac
   done
@@ -394,18 +325,24 @@ main() {
       case "${A[$i]}" in
         tmux)
           read -rp "Închid sesiunea tmux '${N[$i]}'? [d/N] " ok
-          case "$ok" in d|D|y|Y) tmux kill-session -t "=${N[$i]}"; reg_del "${N[$i]}" ;; esac ;;
+          case "$ok" in d|D|y|Y) with_registry_lock close_session "${N[$i]}" ;; esac ;;
         stopped)
-          reg_del "${N[$i]}" ;;   # conversația rămâne în folderul ei
+          with_registry_lock reg_del "${N[$i]}" ;;   # conversația rămâne în folderul ei
       esac
       continue
     fi
 
     case "${A[$i]}" in
       new)     new_session "$PWD" && exit ;;
-      tmux)    attach "${N[$i]}" && exit ;;
       conv)    open_conv "$(safe "cc-$(basename "$PWD")-${S[$i]:0:8}")" "$PWD" "${S[$i]}" && exit ;;
-      stopped)
+      tmux|stopped)
+        if running "${N[$i]}"; then
+          session_ours "${N[$i]}" || continue
+          if ! agent_stopped "${N[$i]}"; then
+            attach "${N[$i]}" && exit
+            continue
+          fi
+        fi
         if [ -n "${S[$i]}" ]; then open_conv "${N[$i]}" "${D[$i]}" "${S[$i]}" && exit; continue; fi
         sub_menu "${N[$i]}" "${D[$i]}"
         CUR=0 ;;
